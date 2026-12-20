@@ -1,0 +1,61 @@
+schema_version = 2
+project_id = "d2-mcp"
+default_target = "local-workstation"
+release_id_template = "d2-mcp-{source_commit}-r{revision}"
+
+[source]
+kind = "git_head"
+worktree = "exclude_uncommitted"
+
+[targets.local-workstation]
+continuity = "project_owned_handoff"
+coordination_resources = ["host:workstation", "service:d2-mcp"]
+
+[targets.local-workstation.vars]
+binary_path = "/home/stranmor/.local/libexec/codex-mcp/versions/d2-mcp-20168dbcf74c/d2-mcp"
+provenance_path = "/home/stranmor/.local/libexec/codex-mcp/versions/d2-mcp-20168dbcf74c/provenance.json"
+service = "d2-mcp-20168dbcf74c.service"
+mcp_url = "http://127.0.0.1:9713/mcp"
+
+[build]
+argv = [
+  "./.deploy/adapter.sh", "build",
+  "--commit", "{source_commit}",
+  "--release-id", "{release_id}",
+  "--output", "{artifact_dir}/{release_id}.tar",
+]
+capture = [
+  { name = "archive", kind = "absolute_file", under = "{artifact_dir}" },
+  { name = "archive_sha256", kind = "sha256", file = "{archive}" },
+  { name = "binary_sha256", kind = "sha256" },
+]
+
+[verify]
+argv = [
+  "./.deploy/adapter.sh", "verify",
+  "--commit", "{source_commit}",
+  "--release-id", "{release_id}",
+  "--archive", "{archive}",
+  "--archive-sha256", "{archive_sha256}",
+  "--binary-sha256", "{binary_sha256}",
+]
+
+[apply]
+argv = [
+  "./.deploy/adapter.sh", "apply",
+  "--commit", "{source_commit}",
+  "--release-id", "{release_id}",
+  "--transaction-id", "{transaction_id}",
+  "--archive", "{archive}",
+  "--archive-sha256", "{archive_sha256}",
+  "--binary-sha256", "{binary_sha256}",
+  "--binary-path", "{binary_path}",
+  "--provenance-path", "{provenance_path}",
+  "--service", "{service}",
+  "--mcp-url", "{mcp_url}",
+]
+resume = "same_command"
+success = "applied_and_verified"
+
+[recovery]
+mode = "apply_owned"
