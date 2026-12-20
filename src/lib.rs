@@ -435,7 +435,7 @@ fn validate_source(
     }
     if !allow_remote_assets && contains_remote_asset_reference(source) {
         return Err(D2McpError::InvalidInput(
-            "source contains http:// or https:// references; pass allow_remote_assets=true only when remote asset fetches are expected".to_string(),
+            "source references a remote http:// or https:// asset (e.g. icon, import, or embedded image); pass allow_remote_assets=true only when remote asset fetches are expected".to_string(),
         ));
     }
     Ok(())
@@ -443,7 +443,265 @@ fn validate_source(
 
 fn contains_remote_asset_reference(source: &str) -> bool {
     let lower = source.to_ascii_lowercase();
-    lower.contains("http://") || lower.contains("https://")
+    if !lower.contains("http://") && !lower.contains("https://") {
+        return false;
+    }
+
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut stmt = String::new();
+
+    while i < len {
+        // Block comment: """ ... """
+        if i + 2 < len && &bytes[i..i + 3] == b"\"\"\"" {
+            i += 3;
+            while i < len {
+                if i + 2 < len && &bytes[i..i + 3] == b"\"\"\"" {
+                    i += 3;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // Line comment: # ... \n
+        if bytes[i] == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block string: |...| or ||...|| etc.
+        if bytes[i] == b'|' {
+            let start_pipes = i;
+            while i < len && bytes[i] == b'|' {
+                i += 1;
+            }
+            let pipe_count = i - start_pipes;
+            let content_start = i;
+            while i < len {
+                if bytes[i] == b'|' {
+                    let close_start = i;
+                    while i < len && bytes[i] == b'|' {
+                        i += 1;
+                    }
+                    if i - close_start == pipe_count {
+                        let block_content = &source[content_start..close_start];
+                        if block_string_has_remote_asset(block_content) {
+                            return true;
+                        }
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            stmt.clear();
+            continue;
+        }
+
+        // Quoted string: "..." or '...'
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 1;
+                    if let Some(ch) = source[i..].chars().next() {
+                        i += ch.len_utf8();
+                    }
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            stmt.push_str(&source[start..i]);
+            continue;
+        }
+
+        // Variable interpolation: ${...} (do not split on its braces)
+        if bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+            let start = i;
+            i += 2;
+            while i < len && bytes[i] != b'}' && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < len && bytes[i] == b'}' {
+                i += 1;
+            }
+            stmt.push_str(&source[start..i]);
+            continue;
+        }
+
+        // Statement boundaries
+        if bytes[i] == b'\n' || bytes[i] == b';' || bytes[i] == b'{' || bytes[i] == b'}' {
+            if statement_references_remote_asset(&stmt) {
+                return true;
+            }
+            stmt.clear();
+            i += 1;
+            continue;
+        }
+
+        if let Some(ch) = source[i..].chars().next() {
+            stmt.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    statement_references_remote_asset(&stmt)
+}
+
+fn statement_references_remote_asset(raw_stmt: &str) -> bool {
+    let stmt = raw_stmt.trim();
+    if stmt.is_empty() {
+        return false;
+    }
+
+    if is_remote_import(stmt) {
+        return true;
+    }
+
+    let Some((raw_key, raw_value)) = split_first_unquoted_colon(stmt) else {
+        return false;
+    };
+    let value = raw_value.trim();
+    if is_remote_import(value) {
+        return true;
+    }
+
+    let key = raw_key.trim();
+    if key_last_segment_is_icon(key) {
+        let lower_val = value.to_ascii_lowercase();
+        if lower_val.contains("http://")
+            || lower_val.contains("https://")
+            || lower_val.contains("${")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn block_string_has_remote_asset(content: &str) -> bool {
+    let lower = content.to_ascii_lowercase();
+    if !lower.contains("http://") && !lower.contains("https://") {
+        return false;
+    }
+    let mut rest = lower.as_str();
+    while let Some(pos) = rest.find("![") {
+        let after = &rest[pos + 2..];
+        if let Some(close_bracket) = after.find("](") {
+            let url_part = after[close_bracket + 2..].trim_start();
+            if url_part.starts_with("http://") || url_part.starts_with("https://") {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    for tag in ["<img", "<image", "<iframe", "<script", "<link"] {
+        if lower.contains(tag) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_remote_import(text: &str) -> bool {
+    let trimmed = text.trim();
+    let target = trimmed
+        .strip_prefix("...@")
+        .or_else(|| trimmed.strip_prefix('@'))
+        .map(str::trim)
+        .map(|s| s.trim_matches(|c| c == '"' || c == '\''));
+    matches!(
+        target.map(|s| s.to_ascii_lowercase()),
+        Some(t) if t.starts_with("http://") || t.starts_with("https://")
+    )
+}
+
+fn split_first_unquoted_colon(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                if let Some(ch) = s[i..].chars().next() {
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+        } else if b == b':' {
+            return Some((&s[..i], &s[i + 1..]));
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn key_last_segment_is_icon(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut last_dot: Option<usize> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                if let Some(ch) = key[i..].chars().next() {
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+        } else if b == b'.' {
+            last_dot = Some(i);
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    let segment = match last_dot {
+        Some(pos) => &key[pos + 1..],
+        None => key,
+    }
+    .trim();
+    let unquoted = if (segment.starts_with('"') && segment.ends_with('"') && segment.len() >= 2)
+        || (segment.starts_with('\'') && segment.ends_with('\'') && segment.len() >= 2)
+    {
+        &segment[1..segment.len() - 1]
+    } else {
+        segment
+    };
+    unquoted.trim().eq_ignore_ascii_case("icon")
 }
 
 fn validate_render_args(args: &D2RenderArgs) -> Result<(), D2McpError> {
@@ -728,9 +986,77 @@ mod tests {
     #[test]
     fn rejects_remote_assets_by_default() {
         let config = D2Config::from_env();
-        let err = validate_source("x: {icon: https://example.com/a.svg}", false, &config)
-            .expect_err("remote asset rejected");
-        assert!(err.to_string().contains("allow_remote_assets"));
+        for source in [
+            "x: {icon: https://example.com/a.svg}",
+            "x.icon: http://example.com/a.png",
+            r#"x: { "icon": "https://example.com/a.svg" }"#,
+            "classes: { svc: { icon: https://example.com/svc.svg } }",
+            "vars: { u: https://example.com/a.svg }\nx.icon: ${u}",
+            "doc: |md\n  ![logo](https://example.com/logo.png)\n|",
+            "doc: |md\n  <img src=\"https://example.com/p.png\">\n|",
+            "...@https://example.com/shared.d2",
+        ] {
+            let err = validate_source(source, false, &config)
+                .expect_err(&format!("remote asset should be rejected: {source}"));
+            assert!(
+                err.to_string().contains("allow_remote_assets"),
+                "unexpected error for {source}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_urls_in_labels_links_comments_and_markdown_links() {
+        let config = D2Config::from_env();
+        for source in [
+            "api: https://api.example.com/v1/webhooks",
+            r#"api: "POST https://api.example.com/v1/webhooks""#,
+            "client -> api: https://hooks.example.com/callback",
+            "docs: { link: https://docs.example.com/api }",
+            "docs.link: http://internal.example.local/spec",
+            "# Reference: https://example.com/architecture\na -> b",
+            "\"\"\"\nicon: https://example.com/ignored.svg\n\"\"\"\na -> b",
+            "x: { icon: ./local.svg # https://example.com/source }",
+            "service_icon: https://example.com/info",
+            "notes: |md\n  See [API docs](https://docs.example.com) for details\n|",
+            r#"x: "literal { icon: https://example.com/not-a-directive.svg }""#,
+        ] {
+            validate_source(source, false, &config)
+                .unwrap_or_else(|err| panic!("safe URL reference rejected for `{source}`: {err}"));
+        }
+    }
+
+    #[test]
+    fn allows_remote_assets_when_explicitly_enabled() {
+        let config = D2Config::from_env();
+        validate_source("x: {icon: https://example.com/a.svg}", true, &config)
+            .expect("remote asset allowed with allow_remote_assets=true");
+    }
+
+    #[test]
+    fn validates_real_d2_diagram_with_urls_in_labels_links_and_comments() {
+        if std::process::Command::new("d2")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let report = validate_d2(D2ValidateArgs {
+            source: concat!(
+                "# Webhook routing diagram: https://docs.example.com/webhooks\n",
+                "client -> api: \"POST https://api.example.com/v1/hook\"\n",
+                "api: {\n",
+                "  label: \"Webhook Receiver\\nhttps://api.example.com\"\n",
+                "  link: https://docs.example.com/webhooks\n",
+                "}\n",
+            )
+            .to_string(),
+            allow_remote_assets: false,
+            timeout_seconds: Some(10),
+        })
+        .expect("validate_d2 should succeed for safe URLs");
+        assert_eq!(report.status, D2ValidationStatus::Valid);
     }
 
     #[test]
