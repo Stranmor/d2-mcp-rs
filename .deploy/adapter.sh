@@ -170,12 +170,14 @@ apply_release() {
     require_tool "$tool"
   done
 
-  verify_release \
-    --commit "$commit" \
-    --release-id "$release_id" \
-    --archive "$archive" \
-    --archive-sha256 "$archive_sha256" \
-    --binary-sha256 "$binary_sha256"
+  (
+    verify_release \
+      --commit "$commit" \
+      --release-id "$release_id" \
+      --archive "$archive" \
+      --archive-sha256 "$archive_sha256" \
+      --binary-sha256 "$binary_sha256"
+  )
   require_source_head "$commit"
 
   local state_root tx_dir lock_path stage_dir
