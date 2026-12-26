@@ -417,6 +417,12 @@ fn env_usize(name: &str, default_value: usize) -> usize {
         .unwrap_or(default_value)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssetViolation {
+    LocalOrUnsafeAsset,
+    RemoteAsset,
+}
+
 fn validate_source(
     source: &str,
     allow_remote_assets: bool,
@@ -433,20 +439,20 @@ fn validate_source(
             config.max_source_bytes
         )));
     }
-    if !allow_remote_assets && contains_remote_asset_reference(source) {
-        return Err(D2McpError::InvalidInput(
-            "source references a remote http:// or https:// asset (e.g. icon, import, or embedded image); pass allow_remote_assets=true only when remote asset fetches are expected".to_string(),
-        ));
+    if let Some(violation) = inspect_source_assets(source, allow_remote_assets) {
+        return match violation {
+            AssetViolation::LocalOrUnsafeAsset => Err(D2McpError::InvalidInput(
+                "source references a local file or disallowed asset scheme (e.g. local @/...@ import, local icon path, file://, ftp://, data:, or protocol-relative // URL); local file reads and unsafe asset schemes are always blocked".to_string(),
+            )),
+            AssetViolation::RemoteAsset => Err(D2McpError::InvalidInput(
+                "source references a remote http:// or https:// asset (e.g. icon, import, or embedded image); pass allow_remote_assets=true only when remote asset fetches are expected".to_string(),
+            )),
+        };
     }
     Ok(())
 }
 
-fn contains_remote_asset_reference(source: &str) -> bool {
-    let lower = source.to_ascii_lowercase();
-    if !lower.contains("http://") && !lower.contains("https://") {
-        return false;
-    }
-
+fn inspect_source_assets(source: &str, allow_remote_assets: bool) -> Option<AssetViolation> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -482,6 +488,7 @@ fn contains_remote_asset_reference(source: &str) -> bool {
             }
             let pipe_count = i - start_pipes;
             let content_start = i;
+            let mut content_end = len;
             while i < len {
                 if bytes[i] == b'|' {
                     let close_start = i;
@@ -489,15 +496,22 @@ fn contains_remote_asset_reference(source: &str) -> bool {
                         i += 1;
                     }
                     if i - close_start == pipe_count {
-                        let block_content = &source[content_start..close_start];
-                        if block_string_has_remote_asset(block_content) {
-                            return true;
-                        }
+                        content_end = close_start;
                         break;
                     }
                 } else {
                     i += 1;
                 }
+            }
+            let block_content = &source[content_start..content_end];
+            if let Some((raw_key, _)) = split_first_unquoted_colon(stmt.trim())
+                && key_last_segment_is_icon(raw_key.trim())
+                && let Some(violation) = classify_icon_value(block_content, allow_remote_assets)
+            {
+                return Some(violation);
+            }
+            if let Some(violation) = inspect_block_string(block_content, allow_remote_assets) {
+                return Some(violation);
             }
             stmt.clear();
             continue;
@@ -542,8 +556,8 @@ fn contains_remote_asset_reference(source: &str) -> bool {
 
         // Statement boundaries
         if bytes[i] == b'\n' || bytes[i] == b';' || bytes[i] == b'{' || bytes[i] == b'}' {
-            if statement_references_remote_asset(&stmt) {
-                return true;
+            if let Some(violation) = inspect_statement(&stmt, allow_remote_assets) {
+                return Some(violation);
             }
             stmt.clear();
             i += 1;
@@ -558,76 +572,166 @@ fn contains_remote_asset_reference(source: &str) -> bool {
         }
     }
 
-    statement_references_remote_asset(&stmt)
+    inspect_statement(&stmt, allow_remote_assets)
 }
 
-fn statement_references_remote_asset(raw_stmt: &str) -> bool {
+fn inspect_statement(raw_stmt: &str, allow_remote_assets: bool) -> Option<AssetViolation> {
     let stmt = raw_stmt.trim();
     if stmt.is_empty() {
-        return false;
+        return None;
     }
 
-    if is_remote_import(stmt) {
-        return true;
+    if let Some(violation) = classify_import(stmt, allow_remote_assets) {
+        return Some(violation);
     }
 
-    let Some((raw_key, raw_value)) = split_first_unquoted_colon(stmt) else {
-        return false;
-    };
+    let (raw_key, raw_value) = split_first_unquoted_colon(stmt)?;
     let value = raw_value.trim();
-    if is_remote_import(value) {
-        return true;
+    if let Some(violation) = classify_import(value, allow_remote_assets) {
+        return Some(violation);
     }
 
     let key = raw_key.trim();
     if key_last_segment_is_icon(key) {
-        let lower_val = value.to_ascii_lowercase();
-        if lower_val.contains("http://")
-            || lower_val.contains("https://")
-            || lower_val.contains("${")
-        {
-            return true;
-        }
+        return classify_icon_value(value, allow_remote_assets);
     }
 
-    false
+    None
 }
 
-fn block_string_has_remote_asset(content: &str) -> bool {
+fn inspect_block_string(content: &str, allow_remote_assets: bool) -> Option<AssetViolation> {
     let lower = content.to_ascii_lowercase();
-    if !lower.contains("http://") && !lower.contains("https://") {
-        return false;
-    }
+
     let mut rest = lower.as_str();
     while let Some(pos) = rest.find("![") {
         let after = &rest[pos + 2..];
         if let Some(close_bracket) = after.find("](") {
-            let url_part = after[close_bracket + 2..].trim_start();
-            if url_part.starts_with("http://") || url_part.starts_with("https://") {
-                return true;
+            let raw_target = after[close_bracket + 2..].trim_start();
+            let target_end = raw_target
+                .find(|c: char| c == ')' || c.is_whitespace())
+                .unwrap_or(raw_target.len());
+            let target = raw_target[..target_end]
+                .trim_matches(|c| c == '<' || c == '>' || c == '"' || c == '\'');
+            if !target.is_empty() {
+                if is_disallowed_scheme_or_protocol_relative(target) {
+                    return Some(AssetViolation::LocalOrUnsafeAsset);
+                }
+                if is_http_or_https(target) {
+                    if !allow_remote_assets {
+                        return Some(AssetViolation::RemoteAsset);
+                    }
+                } else {
+                    return Some(AssetViolation::LocalOrUnsafeAsset);
+                }
             }
         }
         rest = after;
     }
+
     for tag in ["<img", "<image", "<iframe", "<script", "<link"] {
         if lower.contains(tag) {
-            return true;
+            if lower.contains("file:")
+                || lower.contains("ftp:")
+                || lower.contains("data:")
+                || lower.contains("\"//")
+                || lower.contains("'//")
+                || lower.contains("=//")
+            {
+                return Some(AssetViolation::LocalOrUnsafeAsset);
+            }
+            if lower.contains("http://") || lower.contains("https://") {
+                if !allow_remote_assets {
+                    return Some(AssetViolation::RemoteAsset);
+                }
+            } else {
+                return Some(AssetViolation::LocalOrUnsafeAsset);
+            }
         }
     }
-    false
+
+    None
 }
 
-fn is_remote_import(text: &str) -> bool {
+fn classify_import(text: &str, allow_remote_assets: bool) -> Option<AssetViolation> {
     let trimmed = text.trim();
-    let target = trimmed
-        .strip_prefix("...@")
-        .or_else(|| trimmed.strip_prefix('@'))
-        .map(str::trim)
-        .map(|s| s.trim_matches(|c| c == '"' || c == '\''));
-    matches!(
-        target.map(|s| s.to_ascii_lowercase()),
-        Some(t) if t.starts_with("http://") || t.starts_with("https://")
-    )
+    let after_at = if let Some(rest) = trimmed.strip_prefix("...") {
+        rest.trim_start().strip_prefix('@')?
+    } else {
+        trimmed.strip_prefix('@')?
+    };
+
+    let target = unquote_d2_value(after_at.trim());
+    if target.is_empty() {
+        return Some(AssetViolation::LocalOrUnsafeAsset);
+    }
+
+    let lower = target.to_ascii_lowercase();
+    if is_http_or_https(&lower) {
+        if allow_remote_assets {
+            None
+        } else {
+            Some(AssetViolation::RemoteAsset)
+        }
+    } else {
+        Some(AssetViolation::LocalOrUnsafeAsset)
+    }
+}
+
+fn classify_icon_value(raw_value: &str, allow_remote_assets: bool) -> Option<AssetViolation> {
+    let trimmed = raw_value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let unquoted = unquote_d2_value(trimmed);
+    if unquoted.is_empty() {
+        return None;
+    }
+
+    let lower = unquoted.to_ascii_lowercase();
+    if lower.contains("${") {
+        return if allow_remote_assets {
+            Some(AssetViolation::LocalOrUnsafeAsset)
+        } else {
+            Some(AssetViolation::RemoteAsset)
+        };
+    }
+
+    if is_disallowed_scheme_or_protocol_relative(&lower) {
+        return Some(AssetViolation::LocalOrUnsafeAsset);
+    }
+
+    if is_http_or_https(&lower) {
+        return if allow_remote_assets {
+            None
+        } else {
+            Some(AssetViolation::RemoteAsset)
+        };
+    }
+
+    Some(AssetViolation::LocalOrUnsafeAsset)
+}
+
+fn unquote_d2_value(value: &str) -> &str {
+    let trimmed = value.trim();
+    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn is_http_or_https(lower: &str) -> bool {
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn is_disallowed_scheme_or_protocol_relative(lower: &str) -> bool {
+    lower.starts_with("file:")
+        || lower.starts_with("ftp:")
+        || lower.starts_with("data:")
+        || lower.starts_with("//")
 }
 
 fn split_first_unquoted_colon(s: &str) -> Option<(&str, &str)> {
@@ -1015,10 +1119,15 @@ mod tests {
             "docs: { link: https://docs.example.com/api }",
             "docs.link: http://internal.example.local/spec",
             "# Reference: https://example.com/architecture\na -> b",
-            "\"\"\"\nicon: https://example.com/ignored.svg\n\"\"\"\na -> b",
-            "x: { icon: ./local.svg # https://example.com/source }",
+            "\"\"\"\nicon: https://example.com/ignored.svg\n@/etc/hostname\n\"\"\"\na -> b",
+            "x: { label: ok # https://example.com/source }",
+            "# Local import in comment: @/etc/hostname and ...@/etc/passwd\na -> b",
+            "user: user@example.com",
+            "client -> support: \"mailto:help@example.com\"",
+            r#"handle: "@stranmor""#,
+            r#""@handle": "quoted key with at-sign""#,
             "service_icon: https://example.com/info",
-            "notes: |md\n  See [API docs](https://docs.example.com) for details\n|",
+            "notes: |md\n  See [API docs](https://docs.example.com) or email user@example.com\n|",
             r#"x: "literal { icon: https://example.com/not-a-directive.svg }""#,
         ] {
             validate_source(source, false, &config)
@@ -1027,10 +1136,88 @@ mod tests {
     }
 
     #[test]
+    fn rejects_local_imports_local_icons_and_disallowed_schemes_always() {
+        let config = D2Config::from_env();
+        for source in [
+            "a: @/etc/hostname",
+            r#"a: @"/etc/hostname""#,
+            "a: @'/etc/hostname'",
+            "a: @./secret.d2",
+            "a: @../secret.d2",
+            "a: @shared",
+            "...@/etc/hostname",
+            "...@/home/stranmor/secret",
+            "...@../../etc/passwd",
+            "... @/etc/hostname",
+            "a: @file:///etc/passwd",
+            "...@file:///etc/passwd",
+            "a: @ftp://evil.example/a.d2",
+            "a: @data:text/plain,a->b",
+            "a: @//evil.example/a.d2",
+            "...@//evil.example/a.d2",
+            "x: { icon: file:///etc/hostname }",
+            "x: { icon: FILE:///etc/hostname }",
+            "x: { icon: /etc/hostname }",
+            "x: { icon: ./local.svg }",
+            "x: { icon: ../secret.png }",
+            "x: { icon: icons/db.svg }",
+            r#"x.icon: "file:///etc/passwd""#,
+            "x: { icon: ftp://evil.example/a.svg }",
+            "x: { icon: data:image/svg+xml,<svg/> }",
+            "x: { icon: //evil.example/a.svg }",
+            "x.icon: |/etc/hostname|",
+            "x.icon: |file:///etc/hostname|",
+            "doc: |md\n  ![leak](file:///etc/hostname)\n|",
+            "doc: |md\n  ![leak](//evil.example/a.png)\n|",
+            "doc: |md\n  ![leak](/etc/hostname)\n|",
+            "doc: |md\n  <img src=\"file:///etc/hostname\">\n|",
+            "doc: |md\n  <img src=\"//evil.example/a.png\">\n|",
+            "vars: { u: /etc/hostname }\nx.icon: ${u}",
+        ] {
+            for allow_remote in [false, true] {
+                let err = validate_source(source, allow_remote, &config).expect_err(&format!(
+                    "unsafe asset should be rejected (allow_remote={allow_remote}): {source}"
+                ));
+                assert!(
+                    matches!(err, D2McpError::InvalidInput(_)),
+                    "expected InvalidInput for `{source}` (allow_remote={allow_remote}), got: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_d2_rejects_local_imports_and_file_icons_before_spawning_d2() {
+        for source in [
+            "a: @/etc/hostname",
+            "...@/etc/hostname",
+            "x: { icon: file:///etc/hostname }",
+            "x: { icon: /etc/hostname }",
+        ] {
+            let err = validate_d2(D2ValidateArgs {
+                source: source.to_string(),
+                allow_remote_assets: true,
+                timeout_seconds: Some(5),
+            })
+            .expect_err(&format!("validate_d2 must reject `{source}`"));
+            assert!(
+                matches!(err, D2McpError::InvalidInput(_)),
+                "expected InvalidInput before d2 spawn for `{source}`, got: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn allows_remote_assets_when_explicitly_enabled() {
         let config = D2Config::from_env();
-        validate_source("x: {icon: https://example.com/a.svg}", true, &config)
-            .expect("remote asset allowed with allow_remote_assets=true");
+        for source in [
+            "x: {icon: https://example.com/a.svg}",
+            "x.icon: http://example.com/a.png",
+            "...@https://example.com/shared.d2",
+        ] {
+            validate_source(source, true, &config)
+                .unwrap_or_else(|err| panic!("remote asset should be allowed with allow_remote_assets=true for `{source}`: {err}"));
+        }
     }
 
     #[test]
@@ -1123,5 +1310,152 @@ mod tests {
         })
         .expect_err("out-of-range theme rejected");
         assert!(err.to_string().contains("theme must be between"));
+    }
+
+    mod pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn local_path_strategy() -> impl Strategy<Value = String> {
+            prop_oneof![
+                "/[a-z][a-z0-9_/-]{1,24}",
+                "\\./[a-z][a-z0-9_/-]{1,24}",
+                "\\.\\./[a-z][a-z0-9_/-]{1,24}",
+                "[a-z][a-z0-9_-]{1,12}/[a-z][a-z0-9_.-]{1,12}",
+                "[a-z][a-z0-9_-]{1,16}\\.(d2|svg|png|txt)",
+            ]
+        }
+
+        fn disallowed_scheme_url_strategy() -> impl Strategy<Value = String> {
+            (
+                prop_oneof![
+                    Just("file://"),
+                    Just("FILE:///"),
+                    Just("FiLe:///"),
+                    Just("ftp://"),
+                    Just("FTP://"),
+                    Just("data:"),
+                    Just("DATA:"),
+                    Just("//"),
+                ],
+                "[a-z0-9][a-z0-9._/-]{1,24}",
+            )
+                .prop_map(|(scheme, rest)| format!("{scheme}{rest}"))
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            #[test]
+            fn prop_local_imports_always_rejected(
+                path in local_path_strategy(),
+                prefix in prop_oneof![Just("@"), Just("...@"), Just("... @")],
+                quote in prop_oneof![Just(""), Just("\""), Just("'")],
+                has_key in any::<bool>(),
+                allow_remote in any::<bool>(),
+            ) {
+                let config = D2Config::from_env();
+                let import_expr = format!("{prefix}{quote}{path}{quote}");
+                let source = if has_key {
+                    format!("node: {import_expr}")
+                } else {
+                    import_expr
+                };
+                let res = validate_source(&source, allow_remote, &config);
+                prop_assert!(
+                    matches!(res, Err(D2McpError::InvalidInput(_))),
+                    "local import `{source}` (allow_remote={allow_remote}) must be rejected, got: {res:?}"
+                );
+            }
+
+            #[test]
+            fn prop_disallowed_schemes_and_protocol_relative_always_rejected(
+                url in disallowed_scheme_url_strategy(),
+                form in 0usize..4,
+                allow_remote in any::<bool>(),
+            ) {
+                let config = D2Config::from_env();
+                let source = match form {
+                    0 => format!("a: @{url}"),
+                    1 => format!("...@{url}"),
+                    2 => format!("x: {{ icon: {url} }}"),
+                    _ => format!("x.icon: \"{url}\""),
+                };
+                let res = validate_source(&source, allow_remote, &config);
+                prop_assert!(
+                    matches!(res, Err(D2McpError::InvalidInput(_))),
+                    "disallowed scheme `{source}` (allow_remote={allow_remote}) must be rejected, got: {res:?}"
+                );
+            }
+
+            #[test]
+            fn prop_local_icon_paths_always_rejected(
+                path in local_path_strategy(),
+                key in prop_oneof![
+                    Just("icon"),
+                    Just("x.icon"),
+                    Just("a.b.ICON"),
+                    Just("svc.\"icon\""),
+                    Just("svc.'Icon'"),
+                ],
+                quote in prop_oneof![Just(""), Just("\""), Just("'")],
+                allow_remote in any::<bool>(),
+            ) {
+                let config = D2Config::from_env();
+                let source = format!("{key}: {quote}{path}{quote}");
+                let res = validate_source(&source, allow_remote, &config);
+                prop_assert!(
+                    matches!(res, Err(D2McpError::InvalidInput(_))),
+                    "local icon `{source}` (allow_remote={allow_remote}) must be rejected, got: {res:?}"
+                );
+            }
+
+            #[test]
+            fn prop_safe_labels_emails_and_comments_never_rejected(
+                node in "[a-z][a-z0-9_]{1,10}",
+                local_part in "[a-z][a-z0-9._-]{1,10}",
+                domain in "[a-z]{2,10}\\.[a-z]{2,4}",
+                handle in "[a-z][a-z0-9_]{1,10}",
+                comment_path in local_path_strategy(),
+                allow_remote in any::<bool>(),
+            ) {
+                let config = D2Config::from_env();
+                let source = format!(
+                    "# comment @{comment_path} ...@{comment_path} icon: {comment_path}\n\
+                     {node}: {local_part}@{domain}\n\
+                     contact: \"@{handle}\"\n\
+                     docs: {{ link: https://{domain}/docs }}\n"
+                );
+                let res = validate_source(&source, allow_remote, &config);
+                prop_assert!(
+                    res.is_ok(),
+                    "safe diagram `{source}` (allow_remote={allow_remote}) was falsely rejected: {res:?}"
+                );
+            }
+
+            #[test]
+            fn prop_http_https_assets_respect_allow_remote_assets(
+                scheme in prop_oneof![Just("http://"), Just("https://")],
+                host in "[a-z]{2,10}\\.[a-z]{2,4}",
+                file in "[a-z0-9_-]{1,12}\\.(svg|png|d2)",
+                as_import in any::<bool>(),
+            ) {
+                let config = D2Config::from_env();
+                let url = format!("{scheme}{host}/{file}");
+                let source = if as_import {
+                    format!("...@{url}")
+                } else {
+                    format!("x: {{ icon: {url} }}")
+                };
+                prop_assert!(
+                    matches!(validate_source(&source, false, &config), Err(D2McpError::InvalidInput(_))),
+                    "remote asset `{source}` must be rejected when allow_remote_assets=false"
+                );
+                prop_assert!(
+                    validate_source(&source, true, &config).is_ok(),
+                    "remote asset `{source}` must be allowed when allow_remote_assets=true"
+                );
+            }
+        }
     }
 }

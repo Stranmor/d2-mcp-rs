@@ -26,6 +26,10 @@ The following are rejected:
 
 If no output path is supplied, the server writes under `.d2-mcp-output/` inside `D2_MCP_WORKDIR`.
 
+## Local Imports and Asset Schemes
+
+Local D2 imports (`@path`, `...@path`), local `icon:` paths, disallowed schemes (`file://`, `ftp://`, `data:`), and protocol-relative `//` URLs are **always** blocked before invoking `d2`, regardless of `allow_remote_assets`.
+
 ## Remote Assets
 
 Remote `http://` and `https://` references are blocked by default because D2 can fetch icons or images during rendering.
