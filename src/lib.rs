@@ -7,13 +7,18 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fmt, fs,
-    io::Write,
+    io::{ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 use wait_timeout::ChildExt;
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 
 pub use mcp::D2McpServer;
 
@@ -22,8 +27,17 @@ const DEFAULT_MAX_RENDER_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 20;
 const MAX_TIMEOUT_SECONDS: u64 = 120;
 const MAX_DIAGNOSTIC_BYTES: usize = 32 * 1024;
+const MAX_PIPE_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+const PIPE_DRAIN_AFTER_EXIT_GRACE: Duration = Duration::from_secs(2);
+const PIPE_DRAIN_AFTER_KILL_GRACE: Duration = Duration::from_millis(250);
 const MAX_INLINE_SVG_BYTES: usize = 256 * 1024;
 const MAX_D2_THEME_ID: i64 = 303;
+pub const DEFAULT_MAX_CONCURRENCY: usize = 3;
+pub const MAX_CONCURRENCY_CAP: usize = 16;
+
+pub fn max_render_concurrency_from_env() -> usize {
+    env_usize("D2_MCP_MAX_CONCURRENCY", DEFAULT_MAX_CONCURRENCY).clamp(1, MAX_CONCURRENCY_CAP)
+}
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -294,31 +308,32 @@ pub fn format_d2(args: D2FormatArgs) -> Result<D2FormatReport, D2McpError> {
 
 pub fn render_d2(args: D2RenderArgs) -> Result<D2RenderReport, D2McpError> {
     let config = D2Config::from_env();
-    validate_source(&args.source, args.allow_remote_assets, &config)?;
+    render_d2_with_config(args, &config)
+}
+
+pub fn render_d2_with_config(
+    args: D2RenderArgs,
+    config: &D2Config,
+) -> Result<D2RenderReport, D2McpError> {
+    validate_source(&args.source, args.allow_remote_assets, config)?;
     validate_render_args(&args)?;
     let timeout = timeout_from_args(args.timeout_seconds)?;
     let input = source_tempfile(&args.source)?;
     let source_sha256 = sha256_hex(args.source.as_bytes());
-    let output_path = resolve_output_path(
+    let prepared = prepare_safe_output_target(
         &config.workdir,
         args.output_path.as_deref(),
         args.format,
         &source_sha256,
+        args.overwrite,
     )?;
-    if output_path.exists() && !args.overwrite {
-        return Err(D2McpError::InvalidInput(format!(
-            "output path already exists: {}; pass overwrite=true or choose a different relative output_path",
-            relative_display(&config.workdir, &output_path)
-        )));
-    }
-    if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+
+    let temp_output = prepared.create_temp_output(args.format.extension())?;
 
     let start = std::time::Instant::now();
     let mut spec = CommandSpec::new(&config.d2_binary)
         .arg(input.path())
-        .arg(&output_path)
+        .arg(temp_output.host_path())
         .arg("--stdout-format")
         .arg(args.format.cli_value())
         .arg("--timeout")
@@ -348,15 +363,10 @@ pub fn render_d2(args: D2RenderArgs) -> Result<D2RenderReport, D2McpError> {
     if !output.exit_success {
         return Err(D2McpError::D2Failed(diagnostics_from(&output)));
     }
-    let rendered = fs::read(&output_path)?;
-    if rendered.len() > config.max_render_bytes {
-        let _ = fs::remove_file(&output_path);
-        return Err(D2McpError::InvalidInput(format!(
-            "rendered output is {} bytes, limit is {} bytes",
-            rendered.len(),
-            config.max_render_bytes
-        )));
-    }
+
+    let rendered = temp_output.read_bounded(config.max_render_bytes)?;
+    let display_rel = relative_display(&prepared.canonical_workdir, &prepared.target_path);
+    temp_output.persist_atomic(&prepared.file_name, args.overwrite, &display_rel)?;
 
     let inline_svg = if args.inline_svg && args.format == D2OutputFormat::Svg {
         if rendered.len() <= MAX_INLINE_SVG_BYTES {
@@ -375,7 +385,7 @@ pub fn render_d2(args: D2RenderArgs) -> Result<D2RenderReport, D2McpError> {
         format: args.format,
         source_bytes: usize_to_i64(args.source.len()),
         source_sha256,
-        output_path: relative_display(&config.workdir, &output_path),
+        output_path: display_rel,
         output_bytes: usize_to_i64(rendered.len()),
         output_sha256: sha256_hex(&rendered),
         inline_svg,
@@ -386,15 +396,15 @@ pub fn render_d2(args: D2RenderArgs) -> Result<D2RenderReport, D2McpError> {
 }
 
 #[derive(Debug, Clone)]
-struct D2Config {
-    d2_binary: String,
-    workdir: PathBuf,
-    max_source_bytes: usize,
-    max_render_bytes: usize,
+pub struct D2Config {
+    pub d2_binary: String,
+    pub workdir: PathBuf,
+    pub max_source_bytes: usize,
+    pub max_render_bytes: usize,
 }
 
 impl D2Config {
-    fn from_env() -> Self {
+    pub fn from_env() -> Self {
         let d2_binary = env::var("D2_MCP_D2_BIN").unwrap_or_else(|_| "d2".to_string());
         let workdir = env::var_os("D2_MCP_WORKDIR")
             .map(PathBuf::from)
@@ -862,30 +872,546 @@ fn source_tempfile(source: &str) -> Result<NamedTempFile, D2McpError> {
     Ok(file)
 }
 
-fn resolve_output_path(
-    workdir: &Path,
-    output_path: Option<&str>,
-    format: D2OutputFormat,
-    source_sha256: &str,
-) -> Result<PathBuf, D2McpError> {
-    let relative_path = output_path.map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(".d2-mcp-output").join(format!(
-            "{}.{}",
-            &source_sha256[..16],
-            format.extension()
-        ))
-    });
-    validate_relative_path(&relative_path)?;
-    Ok(workdir.join(relative_path))
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod safe_fs {
+    use super::{D2McpError, relative_display};
+    use std::{
+        ffi::{CString, OsStr, OsString, c_char},
+        fs,
+        io::{Error, ErrorKind, Read},
+        os::{
+            fd::{AsRawFd, FromRawFd, OwnedFd},
+            unix::ffi::OsStrExt,
+        },
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    const O_RDONLY: i32 = 0o0;
+    const O_WRONLY: i32 = 0o1;
+    const O_CREAT: i32 = 0o100;
+    const O_EXCL: i32 = 0o200;
+    const O_NONBLOCK: i32 = 0o4000;
+    const O_DIRECTORY: i32 = 0o200000;
+    const O_NOFOLLOW: i32 = 0o400000;
+    const O_CLOEXEC: i32 = 0o2000000;
+    const RENAME_NOREPLACE: u32 = 1;
+
+    const ENOENT: i32 = 2;
+    const EEXIST: i32 = 17;
+    const ENOTDIR: i32 = 20;
+    const EINVAL: i32 = 22;
+    const ENOSYS: i32 = 38;
+    const ELOOP: i32 = 40;
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    unsafe extern "C" {
+        fn open(pathname: *const c_char, flags: i32, ...) -> i32;
+        fn openat(dirfd: i32, pathname: *const c_char, flags: i32, ...) -> i32;
+        fn mkdirat(dirfd: i32, pathname: *const c_char, mode: u32) -> i32;
+        fn renameat(
+            olddirfd: i32,
+            oldpath: *const c_char,
+            newdirfd: i32,
+            newpath: *const c_char,
+        ) -> i32;
+        fn renameat2(
+            olddirfd: i32,
+            oldpath: *const c_char,
+            newdirfd: i32,
+            newpath: *const c_char,
+            flags: u32,
+        ) -> i32;
+        fn linkat(
+            olddirfd: i32,
+            oldpath: *const c_char,
+            newdirfd: i32,
+            newpath: *const c_char,
+            flags: i32,
+        ) -> i32;
+        fn unlinkat(dirfd: i32, pathname: *const c_char, flags: i32) -> i32;
+    }
+
+    fn os_to_cstring(name: &OsStr) -> Result<CString, D2McpError> {
+        CString::new(name.as_bytes()).map_err(|_| {
+            D2McpError::InvalidInput("output_path contains interior NUL byte".to_string())
+        })
+    }
+
+    pub(super) fn open_root_dir(canonical_workdir: &Path) -> Result<OwnedFd, D2McpError> {
+        let c_path = os_to_cstring(canonical_workdir.as_os_str())?;
+        // SAFETY: `c_path` is a valid NUL-terminated path; returned fd is checked for >= 0.
+        let fd = unsafe { open(c_path.as_ptr(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
+        if fd < 0 {
+            return Err(D2McpError::InvalidInput(format!(
+                "D2_MCP_WORKDIR is not accessible ({}): {}",
+                canonical_workdir.display(),
+                Error::last_os_error()
+            )));
+        }
+        // SAFETY: `fd >= 0` is a freshly opened owned file descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn open_dir_segment_nofollow(parent_fd: &OwnedFd, seg: &OsStr) -> Result<OwnedFd, Error> {
+        let c_seg = CString::new(seg.as_bytes())
+            .map_err(|_| Error::new(ErrorKind::InvalidInput, "NUL byte in path segment"))?;
+        // SAFETY: `parent_fd` is valid and `c_seg` is a NUL-terminated single path component.
+        let fd = unsafe {
+            openat(
+                parent_fd.as_raw_fd(),
+                c_seg.as_ptr(),
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        // SAFETY: `fd >= 0` is a freshly opened owned directory file descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    pub(super) fn ensure_dir_segment_nofollow(
+        parent_fd: &OwnedFd,
+        seg: &OsStr,
+    ) -> Result<OwnedFd, D2McpError> {
+        match open_dir_segment_nofollow(parent_fd, seg) {
+            Ok(fd) => Ok(fd),
+            Err(err) => match err.raw_os_error() {
+                Some(ELOOP) => Err(D2McpError::InvalidInput(
+                    "output_path must not traverse a symlink inside D2_MCP_WORKDIR".to_string(),
+                )),
+                Some(ENOTDIR) => Err(D2McpError::InvalidInput(
+                    "output_path parent component is not a directory".to_string(),
+                )),
+                Some(ENOENT) => {
+                    let c_seg = os_to_cstring(seg)?;
+                    // SAFETY: `parent_fd` is valid and `c_seg` is a NUL-terminated directory name.
+                    let rc = unsafe { mkdirat(parent_fd.as_raw_fd(), c_seg.as_ptr(), 0o755) };
+                    if rc != 0 {
+                        let mk_err = Error::last_os_error();
+                        if mk_err.raw_os_error() != Some(EEXIST) {
+                            return Err(D2McpError::Io(mk_err));
+                        }
+                    }
+                    open_dir_segment_nofollow(parent_fd, seg).map_err(|open_err| {
+                        match open_err.raw_os_error() {
+                            Some(ELOOP) => D2McpError::InvalidInput(
+                                "output_path must not traverse a symlink inside D2_MCP_WORKDIR"
+                                    .to_string(),
+                            ),
+                            Some(ENOTDIR) => D2McpError::InvalidInput(
+                                "output_path parent is not a real directory".to_string(),
+                            ),
+                            _ => D2McpError::Io(open_err),
+                        }
+                    })
+                }
+                _ => Err(D2McpError::Io(err)),
+            },
+        }
+    }
+
+    pub(super) fn check_target_in_dir(
+        parent_fd: &OwnedFd,
+        file_name: &OsStr,
+        overwrite: bool,
+        display_rel: &str,
+    ) -> Result<(), D2McpError> {
+        let c_name = os_to_cstring(file_name)?;
+        // SAFETY: `parent_fd` is pinned to the verified workdir subtree; `O_NOFOLLOW | O_NONBLOCK`
+        // rejects live & dangling symlinks with `ELOOP` and never blocks on FIFOs.
+        let fd = unsafe {
+            openat(
+                parent_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(ENOENT) => Ok(()),
+                Some(ELOOP) => Err(D2McpError::InvalidInput(
+                    "output_path target must not be a symlink".to_string(),
+                )),
+                _ => Err(D2McpError::Io(err)),
+            };
+        }
+        // SAFETY: `fd >= 0` is a freshly opened owned descriptor.
+        let file = fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let meta = file.metadata()?;
+        if meta.is_dir() {
+            return Err(D2McpError::InvalidInput(
+                "output_path points to an existing directory".to_string(),
+            ));
+        }
+        if !meta.is_file() {
+            return Err(D2McpError::InvalidInput(
+                "output_path target is not a regular file".to_string(),
+            ));
+        }
+        if !overwrite {
+            return Err(D2McpError::InvalidInput(format!(
+                "output path already exists: {display_rel}; pass overwrite=true or choose a different relative output_path"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) struct DirScopedTempOutput<'a> {
+        parent_fd: &'a OwnedFd,
+        name_cstr: CString,
+        host_path: PathBuf,
+        persisted: bool,
+    }
+
+    impl<'a> DirScopedTempOutput<'a> {
+        pub(super) fn create(
+            parent_fd: &'a OwnedFd,
+            canonical_parent: &Path,
+            ext: &str,
+        ) -> Result<Self, D2McpError> {
+            let pid = std::process::id();
+            for _ in 0..64 {
+                let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let name = format!(".d2-mcp-tmp-{pid}-{seq}-{:x}.{ext}", nanos & 0xffff_ffff);
+                let name_cstr = CString::new(name.as_str()).map_err(|_| {
+                    D2McpError::Backend("failed to build temporary filename".to_string())
+                })?;
+                // SAFETY: `parent_fd` is valid; `O_CREAT | O_EXCL | O_NOFOLLOW` creates a new
+                // regular file strictly inside `parent_fd` without traversing symlinks.
+                let fd = unsafe {
+                    openat(
+                        parent_fd.as_raw_fd(),
+                        name_cstr.as_ptr(),
+                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                        0o600u32,
+                    )
+                };
+                if fd >= 0 {
+                    // Close initial empty fd so `d2` can write to the path; RAII `Drop` unlinks via `parent_fd`.
+                    drop(unsafe { OwnedFd::from_raw_fd(fd) });
+                    return Ok(Self {
+                        parent_fd,
+                        name_cstr,
+                        host_path: canonical_parent.join(name),
+                        persisted: false,
+                    });
+                }
+                let err = Error::last_os_error();
+                if err.raw_os_error() != Some(EEXIST) {
+                    return Err(D2McpError::Io(err));
+                }
+            }
+            Err(D2McpError::Backend(
+                "failed to allocate unique temporary output file".to_string(),
+            ))
+        }
+
+        pub(super) fn host_path(&self) -> &Path {
+            &self.host_path
+        }
+
+        pub(super) fn read_bounded(&self, max_bytes: usize) -> Result<Vec<u8>, D2McpError> {
+            // SAFETY: open strictly relative to pinned `parent_fd` with `O_NOFOLLOW | O_NONBLOCK`.
+            let fd = unsafe {
+                openat(
+                    self.parent_fd.as_raw_fd(),
+                    self.name_cstr.as_ptr(),
+                    O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let err = Error::last_os_error();
+                if err.raw_os_error() == Some(ELOOP) {
+                    return Err(D2McpError::InvalidInput(
+                        "rendered temporary output became a symlink".to_string(),
+                    ));
+                }
+                return Err(D2McpError::Io(err));
+            }
+            // SAFETY: `fd >= 0` is a freshly opened owned descriptor.
+            let file = fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(D2McpError::InvalidInput(
+                    "rendered temporary output is not a regular file".to_string(),
+                ));
+            }
+            let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+            if meta.len() > max_bytes_u64 {
+                return Err(D2McpError::InvalidInput(format!(
+                    "rendered output is {} bytes, limit is {} bytes",
+                    meta.len(),
+                    max_bytes
+                )));
+            }
+            let cap_hint = usize::try_from(meta.len()).unwrap_or(0).min(max_bytes);
+            let mut rendered = Vec::with_capacity(cap_hint);
+            file.take(max_bytes_u64.saturating_add(1))
+                .read_to_end(&mut rendered)?;
+            if rendered.len() > max_bytes {
+                return Err(D2McpError::InvalidInput(format!(
+                    "rendered output exceeds limit of {max_bytes} bytes"
+                )));
+            }
+            Ok(rendered)
+        }
+
+        pub(super) fn persist_atomic(
+            mut self,
+            target_name: &OsStr,
+            overwrite: bool,
+            display_rel: &str,
+        ) -> Result<(), D2McpError> {
+            check_target_in_dir(self.parent_fd, target_name, overwrite, display_rel)?;
+            let target_cstr = os_to_cstring(target_name)?;
+            if overwrite {
+                // SAFETY: Both paths are single-component names pinned inside `self.parent_fd`.
+                // `renameat` atomically replaces the target directory entry without following symlinks.
+                let rc = unsafe {
+                    renameat(
+                        self.parent_fd.as_raw_fd(),
+                        self.name_cstr.as_ptr(),
+                        self.parent_fd.as_raw_fd(),
+                        target_cstr.as_ptr(),
+                    )
+                };
+                if rc != 0 {
+                    return Err(D2McpError::Io(Error::last_os_error()));
+                }
+                self.persisted = true;
+                return Ok(());
+            }
+
+            // SAFETY: Atomic no-clobber rename strictly inside `self.parent_fd`.
+            let rc = unsafe {
+                renameat2(
+                    self.parent_fd.as_raw_fd(),
+                    self.name_cstr.as_ptr(),
+                    self.parent_fd.as_raw_fd(),
+                    target_cstr.as_ptr(),
+                    RENAME_NOREPLACE,
+                )
+            };
+            if rc == 0 {
+                self.persisted = true;
+                return Ok(());
+            }
+            let err = Error::last_os_error();
+            match err.raw_os_error() {
+                Some(EEXIST) => Err(D2McpError::InvalidInput(format!(
+                    "output path already exists: {display_rel}; pass overwrite=true or choose a different relative output_path"
+                ))),
+                Some(ENOSYS) | Some(EINVAL) => {
+                    // Fallback for filesystems without `RENAME_NOREPLACE`: atomic `linkat` + `unlinkat`.
+                    let link_rc = unsafe {
+                        linkat(
+                            self.parent_fd.as_raw_fd(),
+                            self.name_cstr.as_ptr(),
+                            self.parent_fd.as_raw_fd(),
+                            target_cstr.as_ptr(),
+                            0,
+                        )
+                    };
+                    if link_rc != 0 {
+                        let link_err = Error::last_os_error();
+                        if link_err.raw_os_error() == Some(EEXIST) {
+                            return Err(D2McpError::InvalidInput(format!(
+                                "output path already exists: {display_rel}; pass overwrite=true or choose a different relative output_path"
+                            )));
+                        }
+                        return Err(D2McpError::Io(link_err));
+                    }
+                    unsafe {
+                        let _ = unlinkat(self.parent_fd.as_raw_fd(), self.name_cstr.as_ptr(), 0);
+                    }
+                    self.persisted = true;
+                    Ok(())
+                }
+                _ => Err(D2McpError::Io(err)),
+            }
+        }
+    }
+
+    impl Drop for DirScopedTempOutput<'_> {
+        fn drop(&mut self) {
+            if !self.persisted {
+                // SAFETY: `parent_fd` is borrowed and live for `'a`; removes only our temp entry.
+                unsafe {
+                    let _ = unlinkat(self.parent_fd.as_raw_fd(), self.name_cstr.as_ptr(), 0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn prepare_target(
+        canonical_workdir: PathBuf,
+        parent_segs: &[OsString],
+        file_seg: &OsStr,
+        overwrite: bool,
+    ) -> Result<super::PreparedOutputTarget, D2McpError> {
+        let mut current_fd = open_root_dir(&canonical_workdir)?;
+        let mut current_dir = canonical_workdir.clone();
+        for seg in parent_segs {
+            current_fd = ensure_dir_segment_nofollow(&current_fd, seg)?;
+            current_dir.push(seg);
+        }
+        let target_path = current_dir.join(file_seg);
+        let display_rel = relative_display(&canonical_workdir, &target_path);
+        check_target_in_dir(&current_fd, file_seg, overwrite, &display_rel)?;
+        Ok(super::PreparedOutputTarget {
+            canonical_workdir,
+            canonical_parent: current_dir,
+            target_path,
+            file_name: file_seg.to_os_string(),
+            parent_dir_fd: current_fd,
+        })
+    }
 }
 
-fn validate_relative_path(path: &Path) -> Result<(), D2McpError> {
+#[derive(Debug)]
+struct PreparedOutputTarget {
+    canonical_workdir: PathBuf,
+    canonical_parent: PathBuf,
+    target_path: PathBuf,
+    file_name: OsString,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    parent_dir_fd: std::os::fd::OwnedFd,
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+struct FallbackTempOutput {
+    temp_path: tempfile::TempPath,
+    canonical_workdir: PathBuf,
+    canonical_parent: PathBuf,
+    target_path: PathBuf,
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+impl FallbackTempOutput {
+    fn host_path(&self) -> &Path {
+        self.temp_path.as_ref()
+    }
+
+    fn read_bounded(&self, max_bytes: usize) -> Result<Vec<u8>, D2McpError> {
+        let meta = fs::symlink_metadata(&self.temp_path)?;
+        if meta.file_type().is_symlink() {
+            return Err(D2McpError::InvalidInput(
+                "rendered temporary output became a symlink".to_string(),
+            ));
+        }
+        if !meta.is_file() {
+            return Err(D2McpError::InvalidInput(
+                "rendered temporary output is not a regular file".to_string(),
+            ));
+        }
+        let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        if meta.len() > max_bytes_u64 {
+            return Err(D2McpError::InvalidInput(format!(
+                "rendered output is {} bytes, limit is {} bytes",
+                meta.len(),
+                max_bytes
+            )));
+        }
+        let file = fs::File::open(&self.temp_path)?;
+        let mut rendered = Vec::new();
+        file.take(max_bytes_u64.saturating_add(1))
+            .read_to_end(&mut rendered)?;
+        if rendered.len() > max_bytes {
+            return Err(D2McpError::InvalidInput(format!(
+                "rendered output exceeds limit of {max_bytes} bytes"
+            )));
+        }
+        Ok(rendered)
+    }
+
+    fn persist_atomic(
+        self,
+        _target_name: &OsStr,
+        overwrite: bool,
+        display_rel: &str,
+    ) -> Result<(), D2McpError> {
+        let rechecked_parent = fs::canonicalize(&self.canonical_parent)?;
+        if !rechecked_parent.starts_with(&self.canonical_workdir) {
+            return Err(D2McpError::InvalidInput(
+                "output_path parent escaped D2_MCP_WORKDIR".to_string(),
+            ));
+        }
+        match fs::symlink_metadata(&self.target_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(D2McpError::InvalidInput(
+                        "output_path target must not be a symlink".to_string(),
+                    ));
+                }
+                if meta.is_dir() {
+                    return Err(D2McpError::InvalidInput(
+                        "output_path points to an existing directory".to_string(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(D2McpError::Io(err)),
+        }
+        if overwrite {
+            self.temp_path
+                .persist(&self.target_path)
+                .map_err(|err| D2McpError::Io(err.error))?;
+        } else {
+            self.temp_path
+                .persist_noclobber(&self.target_path)
+                .map_err(|err| {
+                    if err.error.kind() == ErrorKind::AlreadyExists {
+                        D2McpError::InvalidInput(format!(
+                            "output path already exists: {display_rel}; pass overwrite=true or choose a different relative output_path"
+                        ))
+                    } else {
+                        D2McpError::Io(err.error)
+                    }
+                })?;
+        }
+        Ok(())
+    }
+}
+
+impl PreparedOutputTarget {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn create_temp_output(&self, ext: &str) -> Result<safe_fs::DirScopedTempOutput<'_>, D2McpError> {
+        safe_fs::DirScopedTempOutput::create(&self.parent_dir_fd, &self.canonical_parent, ext)
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    fn create_temp_output(&self, ext: &str) -> Result<FallbackTempOutput, D2McpError> {
+        let suffix = format!(".{ext}");
+        let temp_path = tempfile::Builder::new()
+            .prefix(".d2-mcp-tmp-")
+            .suffix(&suffix)
+            .tempfile_in(&self.canonical_parent)?
+            .into_temp_path();
+        Ok(FallbackTempOutput {
+            temp_path,
+            canonical_workdir: self.canonical_workdir.clone(),
+            canonical_parent: self.canonical_parent.clone(),
+            target_path: self.target_path.clone(),
+        })
+    }
+}
+
+fn collect_normal_relative_segments(path: &Path) -> Result<Vec<OsString>, D2McpError> {
     if path.as_os_str().is_empty() {
         return Err(D2McpError::InvalidInput("output_path is empty".to_string()));
     }
+    let mut segments = Vec::new();
     for component in path.components() {
         match component {
-            Component::Normal(_) => {}
+            Component::Normal(seg) => segments.push(seg.to_os_string()),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(D2McpError::InvalidInput(
@@ -894,7 +1420,130 @@ fn validate_relative_path(path: &Path) -> Result<(), D2McpError> {
             }
         }
     }
-    Ok(())
+    if segments.is_empty() {
+        return Err(D2McpError::InvalidInput(
+            "output_path must reference a file inside D2_MCP_WORKDIR".to_string(),
+        ));
+    }
+    Ok(segments)
+}
+
+fn prepare_safe_output_target(
+    workdir: &Path,
+    output_path: Option<&str>,
+    format: D2OutputFormat,
+    source_sha256: &str,
+    overwrite: bool,
+) -> Result<PreparedOutputTarget, D2McpError> {
+    let relative_path = output_path.map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(".d2-mcp-output").join(format!(
+            "{}.{}",
+            &source_sha256[..16],
+            format.extension()
+        ))
+    });
+    let segments = collect_normal_relative_segments(&relative_path)?;
+    let canonical_workdir = fs::canonicalize(workdir).map_err(|err| {
+        D2McpError::InvalidInput(format!(
+            "D2_MCP_WORKDIR is not accessible ({}): {err}",
+            workdir.display()
+        ))
+    })?;
+    if !canonical_workdir.is_dir() {
+        return Err(D2McpError::InvalidInput(
+            "D2_MCP_WORKDIR is not a directory".to_string(),
+        ));
+    }
+
+    let (file_seg, parent_segs) = segments
+        .split_last()
+        .ok_or_else(|| D2McpError::InvalidInput("output_path is empty".to_string()))?;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        safe_fs::prepare_target(canonical_workdir, parent_segs, file_seg, overwrite)
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        let mut current_dir = canonical_workdir.clone();
+        for seg in parent_segs {
+            current_dir.push(seg);
+            match fs::symlink_metadata(&current_dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(D2McpError::InvalidInput(
+                            "output_path must not traverse a symlink inside D2_MCP_WORKDIR"
+                                .to_string(),
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        return Err(D2McpError::InvalidInput(
+                            "output_path parent component is not a directory".to_string(),
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    if let Err(create_err) = fs::create_dir(&current_dir)
+                        && create_err.kind() != ErrorKind::AlreadyExists
+                    {
+                        return Err(D2McpError::Io(create_err));
+                    }
+                    let meta = fs::symlink_metadata(&current_dir)?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(D2McpError::InvalidInput(
+                            "output_path parent is not a real directory".to_string(),
+                        ));
+                    }
+                }
+                Err(err) => return Err(D2McpError::Io(err)),
+            }
+            let canonical_dir = fs::canonicalize(&current_dir)?;
+            if !canonical_dir.starts_with(&canonical_workdir) {
+                return Err(D2McpError::InvalidInput(
+                    "output_path parent escaped D2_MCP_WORKDIR".to_string(),
+                ));
+            }
+        }
+
+        let canonical_parent = fs::canonicalize(&current_dir)?;
+        if !canonical_parent.starts_with(&canonical_workdir) {
+            return Err(D2McpError::InvalidInput(
+                "output_path parent escaped D2_MCP_WORKDIR".to_string(),
+            ));
+        }
+
+        let target_path = canonical_parent.join(file_seg);
+        match fs::symlink_metadata(&target_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(D2McpError::InvalidInput(
+                        "output_path target must not be a symlink".to_string(),
+                    ));
+                }
+                if meta.is_dir() {
+                    return Err(D2McpError::InvalidInput(
+                        "output_path points to an existing directory".to_string(),
+                    ));
+                }
+                if !overwrite {
+                    return Err(D2McpError::InvalidInput(format!(
+                        "output path already exists: {}; pass overwrite=true or choose a different relative output_path",
+                        relative_display(&canonical_workdir, &target_path)
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(D2McpError::Io(err)),
+        }
+
+        Ok(PreparedOutputTarget {
+            canonical_workdir,
+            canonical_parent,
+            target_path,
+            file_name: file_seg.to_os_string(),
+        })
+    }
 }
 
 fn relative_display(workdir: &Path, output_path: &Path) -> String {
@@ -939,31 +1588,144 @@ struct CommandOutput {
     stderr: Vec<u8>,
 }
 
+fn read_pipe_bounded<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if captured.len() < max_bytes {
+                    let remaining = max_bytes - captured.len();
+                    let take = n.min(remaining);
+                    captured.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(captured)
+}
+
+fn kill_child_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if let Ok(pgid) = i32::try_from(pid)
+            && pgid > 1
+        {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            const SIGKILL: i32 = 9;
+            const ESRCH: i32 = 3;
+            // SAFETY: `pgid > 1`, so `-pgid` strictly targets the child's dedicated
+            // process group created via `CommandExt::process_group(0)`, and `child` has not
+            // been reaped yet so its PID/PGID cannot have been recycled.
+            let rc = unsafe { kill(-pgid, SIGKILL) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(ESRCH) {
+                    eprintln!("d2-mcp: kill(-{pgid}, SIGKILL) failed: {err}");
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
+fn collect_pipe_until(
+    rx: &mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    deadline: Instant,
+    stream_name: &str,
+) -> Result<Option<Vec<u8>>, D2McpError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(Ok(bytes)) => Ok(Some(bytes)),
+        Ok(Err(err)) => Err(D2McpError::Io(err)),
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(D2McpError::Backend(format!(
+            "{stream_name} reader thread panicked"
+        ))),
+    }
+}
+
 fn run_d2(spec: CommandSpec) -> Result<CommandOutput, D2McpError> {
-    let mut child = Command::new(&spec.program)
-        .args(&spec.args)
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd
         .spawn()
         .map_err(|err| D2McpError::Backend(format!("failed to start {}: {err}", spec.program)))?;
 
-    match child.wait_timeout(spec.timeout)? {
-        Some(_) => {
-            let output = child.wait_with_output()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let (stdout_tx, stdout_rx) = mpsc::sync_channel(1);
+    let (stderr_tx, stderr_rx) = mpsc::sync_channel(1);
+
+    thread::spawn(move || {
+        let res = match stdout_pipe {
+            Some(pipe) => read_pipe_bounded(pipe, MAX_PIPE_CAPTURE_BYTES),
+            None => Ok(Vec::new()),
+        };
+        let _ = stdout_tx.send(res);
+    });
+    thread::spawn(move || {
+        let res = match stderr_pipe {
+            Some(pipe) => read_pipe_bounded(pipe, MAX_PIPE_CAPTURE_BYTES),
+            None => Ok(Vec::new()),
+        };
+        let _ = stderr_tx.send(res);
+    });
+
+    match child.wait_timeout(spec.timeout) {
+        Ok(Some(status)) => {
+            let drain_grace = PIPE_DRAIN_AFTER_EXIT_GRACE
+                .min(spec.timeout.max(PIPE_DRAIN_AFTER_KILL_GRACE));
+            let deadline = Instant::now() + drain_grace;
+            let Some(stdout) = collect_pipe_until(&stdout_rx, deadline, "stdout")? else {
+                return Err(D2McpError::Timeout(
+                    "d2 exited but a descendant kept stdout open past drain timeout".to_string(),
+                ));
+            };
+            let Some(stderr) = collect_pipe_until(&stderr_rx, deadline, "stderr")? else {
+                return Err(D2McpError::Timeout(
+                    "d2 exited but a descendant kept stderr open past drain timeout".to_string(),
+                ));
+            };
             Ok(CommandOutput {
-                exit_success: output.status.success(),
-                stdout: output.stdout,
-                stderr: output.stderr,
+                exit_success: status.success(),
+                stdout,
+                stderr,
             })
         }
-        None => {
-            let _ = child.kill();
+        Ok(None) => {
+            kill_child_process_group(&mut child);
             let _ = child.wait();
+            let kill_deadline = Instant::now() + PIPE_DRAIN_AFTER_KILL_GRACE;
+            let _ = collect_pipe_until(&stdout_rx, kill_deadline, "stdout");
+            let _ = collect_pipe_until(&stderr_rx, kill_deadline, "stderr");
             Err(D2McpError::Timeout(format!(
                 "d2 exceeded {}s timeout",
                 spec.timeout.as_secs()
             )))
+        }
+        Err(err) => {
+            kill_child_process_group(&mut child);
+            let _ = child.wait();
+            let kill_deadline = Instant::now() + PIPE_DRAIN_AFTER_KILL_GRACE;
+            let _ = collect_pipe_until(&stdout_rx, kill_deadline, "stdout");
+            let _ = collect_pipe_until(&stderr_rx, kill_deadline, "stderr");
+            Err(D2McpError::Io(err))
         }
     }
 }
@@ -1025,7 +1787,11 @@ fn truncate_diagnostic(text: &str) -> String {
     if text.len() <= MAX_DIAGNOSTIC_BYTES {
         return text.trim().to_string();
     }
-    let mut truncated = text[..MAX_DIAGNOSTIC_BYTES].to_string();
+    let mut end = MAX_DIAGNOSTIC_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = text[..end].to_string();
     truncated.push_str("\n[truncated]");
     truncated
 }
@@ -1248,11 +2014,13 @@ mod tests {
 
     #[test]
     fn rejects_parent_dir_output_path() {
-        let err = resolve_output_path(
-            Path::new("/tmp/work"),
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = prepare_safe_output_target(
+            dir.path(),
             Some("../escape.svg"),
             D2OutputFormat::Svg,
             "0123456789abcdef",
+            false,
         )
         .expect_err("parent dir rejected");
         assert!(err.to_string().contains("inside D2_MCP_WORKDIR"));
@@ -1260,16 +2028,19 @@ mod tests {
 
     #[test]
     fn creates_default_output_path_inside_workdir() {
-        let path = resolve_output_path(
-            Path::new("/tmp/work"),
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = prepare_safe_output_target(
+            dir.path(),
             None,
             D2OutputFormat::Png,
             "0123456789abcdef9999",
+            false,
         )
         .expect("default output path");
+        let expected_workdir = fs::canonicalize(dir.path()).expect("canon workdir");
         assert_eq!(
-            path,
-            Path::new("/tmp/work/.d2-mcp-output/0123456789abcdef.png")
+            target.target_path,
+            expected_workdir.join(".d2-mcp-output/0123456789abcdef.png")
         );
     }
 
@@ -1455,6 +2226,430 @@ mod tests {
                     validate_source(&source, true, &config).is_ok(),
                     "remote asset `{source}` must be allowed when allow_remote_assets=true"
                 );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    mod security_and_process_tests {
+        use super::*;
+        use proptest::prelude::*;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        fn write_exec_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+            let path = dir.join(name);
+            fs::write(&path, body).expect("write script");
+            let mut perms = fs::metadata(&path).expect("script metadata").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).expect("chmod script");
+            path
+        }
+
+        fn base_render_args(output_path: &str, overwrite: bool) -> D2RenderArgs {
+            D2RenderArgs {
+                source: "a -> b".to_string(),
+                format: D2OutputFormat::Svg,
+                output_path: Some(output_path.to_string()),
+                overwrite,
+                inline_svg: false,
+                allow_remote_assets: false,
+                theme: None,
+                dark_theme: None,
+                layout: None,
+                sketch: false,
+                pad: None,
+                timeout_seconds: Some(5),
+            }
+        }
+
+        #[test]
+        fn rejects_symlink_dir_nested_live_and_dangling_target_before_spawning_d2() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let workdir = root.path().join("work");
+            let outside = root.path().join("outside");
+            fs::create_dir_all(&workdir).expect("create workdir");
+            fs::create_dir_all(&outside).expect("create outside");
+
+            let marker = root.path().join("d2_was_spawned.marker");
+            let fake_d2 = write_exec_script(
+                root.path(),
+                "fake-d2-marker.sh",
+                &format!(
+                    "#!/bin/sh\necho spawned > \"{}\"\nprintf '<svg/>' > \"$2\"\n",
+                    marker.display()
+                ),
+            );
+
+            // 1. Directory symlink pointing outside workdir
+            symlink(&outside, workdir.join("escape_dir")).expect("symlink dir");
+            // 2. Nested directory symlink
+            fs::create_dir_all(workdir.join("nested")).expect("nested dir");
+            symlink(&outside, workdir.join("nested/link_dir")).expect("nested symlink dir");
+            // 3. Live file symlink pointing to existing outside file
+            let outside_live = outside.join("victim.svg");
+            fs::write(&outside_live, "ORIGINAL_SECRET").expect("write victim");
+            symlink(&outside_live, workdir.join("live_link.svg")).expect("symlink live file");
+            // 4. Dangling file symlink pointing to non-existent outside file
+            let outside_dangling = outside.join("created_outside.svg");
+            symlink(&outside_dangling, workdir.join("dangling_link.svg"))
+                .expect("symlink dangling file");
+
+            let config = D2Config {
+                d2_binary: fake_d2.display().to_string(),
+                workdir: workdir.clone(),
+                max_source_bytes: DEFAULT_MAX_SOURCE_BYTES,
+                max_render_bytes: DEFAULT_MAX_RENDER_BYTES,
+            };
+
+            for rel in [
+                "escape_dir/out.svg",
+                "escape_dir/sub/out.svg",
+                "nested/link_dir/out.svg",
+                "live_link.svg",
+                "dangling_link.svg",
+            ] {
+                for overwrite in [false, true] {
+                    let err = render_d2_with_config(base_render_args(rel, overwrite), &config)
+                        .expect_err(&format!(
+                            "symlink path `{rel}` (overwrite={overwrite}) must be rejected"
+                        ));
+                    assert!(
+                        matches!(err, D2McpError::InvalidInput(_)),
+                        "expected InvalidInput for `{rel}`, got: {err}"
+                    );
+                }
+            }
+
+            assert!(
+                !marker.exists(),
+                "d2 must NEVER be spawned when output_path traverses or targets a symlink"
+            );
+            assert_eq!(
+                fs::read_to_string(&outside_live).expect("read victim"),
+                "ORIGINAL_SECRET"
+            );
+            assert!(!outside_dangling.exists());
+        }
+
+        #[test]
+        fn preserves_existing_file_atomically_when_render_exceeds_max_bytes_or_fails() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let workdir = root.path().join("work");
+            fs::create_dir_all(&workdir).expect("create workdir");
+            let existing = workdir.join("diagram.svg");
+            fs::write(&existing, "<svg>KEEP_ME_INTACT</svg>").expect("seed existing");
+
+            // Oversize fake d2 writes 4096 bytes when max_render_bytes = 256
+            let oversize_d2 = write_exec_script(
+                root.path(),
+                "oversize-d2.sh",
+                "#!/bin/sh\ndd if=/dev/zero bs=4096 count=1 2>/dev/null | tr '\\0' 'A' > \"$2\"\n",
+            );
+            let oversize_cfg = D2Config {
+                d2_binary: oversize_d2.display().to_string(),
+                workdir: workdir.clone(),
+                max_source_bytes: DEFAULT_MAX_SOURCE_BYTES,
+                max_render_bytes: 256,
+            };
+            let err = render_d2_with_config(base_render_args("diagram.svg", true), &oversize_cfg)
+                .expect_err("oversize render must fail");
+            assert!(
+                matches!(err, D2McpError::InvalidInput(_))
+                    && err.to_string().contains("limit is 256 bytes"),
+                "unexpected oversize error: {err}"
+            );
+            assert_eq!(
+                fs::read_to_string(&existing).expect("existing preserved after oversize"),
+                "<svg>KEEP_ME_INTACT</svg>"
+            );
+            // No leaked temp files inside workdir
+            let leftovers: Vec<_> = fs::read_dir(&workdir)
+                .expect("read workdir")
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".d2-mcp-tmp-"))
+                .collect();
+            assert!(leftovers.is_empty(), "temp output file leaked: {leftovers:?}");
+
+            // Failing fake d2 writes partial garbage to temp path then exits 1
+            let failing_d2 = write_exec_script(
+                root.path(),
+                "failing-d2.sh",
+                "#!/bin/sh\nprintf 'CORRUPT_PARTIAL' > \"$2\"\necho 'syntax error' >&2\nexit 1\n",
+            );
+            let failing_cfg = D2Config {
+                d2_binary: failing_d2.display().to_string(),
+                workdir: workdir.clone(),
+                max_source_bytes: DEFAULT_MAX_SOURCE_BYTES,
+                max_render_bytes: DEFAULT_MAX_RENDER_BYTES,
+            };
+            let err = render_d2_with_config(base_render_args("diagram.svg", true), &failing_cfg)
+                .expect_err("failing d2 must return error");
+            assert!(matches!(err, D2McpError::D2Failed(_)));
+            assert_eq!(
+                fs::read_to_string(&existing).expect("existing preserved after d2 failure"),
+                "<svg>KEEP_ME_INTACT</svg>"
+            );
+        }
+
+        #[test]
+        fn run_d2_drains_over_256kib_and_caps_over_4mib_without_deadlock() {
+            let root = tempfile::tempdir().expect("tempdir");
+            // Emit 300 KiB to stdout AND 300 KiB to stderr (far above Linux 64 KiB pipe capacity)
+            let chatty = write_exec_script(
+                root.path(),
+                "chatty-d2.sh",
+                "#!/bin/sh\ndd if=/dev/zero bs=1024 count=300 2>/dev/null | tr '\\0' 'O'\ndd if=/dev/zero bs=1024 count=300 2>/dev/null | tr '\\0' 'E' >&2\n",
+            );
+            let output = run_d2(
+                CommandSpec::new(&chatty.display().to_string()).timeout(Duration::from_secs(5)),
+            )
+            .expect("300 KiB stdout+stderr must complete without pipe deadlock");
+            assert!(output.exit_success);
+            assert_eq!(output.stdout.len(), 300 * 1024);
+            assert_eq!(output.stderr.len(), 300 * 1024);
+
+            // Emit 5 MiB (> MAX_PIPE_CAPTURE_BYTES = 4 MiB) — must drain cleanly and cap capture at 4 MiB
+            let flood = write_exec_script(
+                root.path(),
+                "flood-5mb.sh",
+                "#!/bin/sh\ndd if=/dev/zero bs=1048576 count=5 2>/dev/null | tr '\\0' 'X'\n",
+            );
+            let flood_out = run_d2(
+                CommandSpec::new(&flood.display().to_string()).timeout(Duration::from_secs(10)),
+            )
+            .expect("5 MiB stdout must drain without deadlock or OOM");
+            assert!(flood_out.exit_success);
+            assert_eq!(flood_out.stdout.len(), MAX_PIPE_CAPTURE_BYTES);
+        }
+
+        #[test]
+        fn run_d2_does_not_hang_if_detached_descendant_keeps_pipe_open() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let rogue_pid_file = root.path().join("rogue.pid");
+            // Spawn a setsid-detached descendant holding stdout open while parent exits 0 immediately
+            let spawner = write_exec_script(
+                root.path(),
+                "leak-pipe-exit.sh",
+                &format!(
+                    "#!/bin/sh\nsetsid sh -c 'echo $$ > \"{0}.tmp\" && mv \"{0}.tmp\" \"{0}\" && sleep 30' &\nexit 0\n",
+                    rogue_pid_file.display()
+                ),
+            );
+            let t0 = Instant::now();
+            let err = run_d2(
+                CommandSpec::new(&spawner.display().to_string()).timeout(Duration::from_secs(1)),
+            )
+            .expect_err("leaked stdout pipe must time out cleanly rather than hanging forever");
+            assert!(matches!(err, D2McpError::Timeout(_)), "got: {err}");
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "run_d2 took too long ({:?}) on detached descendant pipe leak",
+                t0.elapsed()
+            );
+
+            // Clean up detached test sleeper so no orphan remains
+            if let Ok(pid_str) = fs::read_to_string(&rogue_pid_file)
+                && let Ok(rogue_pid) = pid_str.trim().parse::<i32>()
+                && rogue_pid > 1
+            {
+                unsafe extern "C" {
+                    fn kill(pid: i32, sig: i32) -> i32;
+                }
+                unsafe {
+                    let _ = kill(-rogue_pid, 9);
+                    let _ = kill(rogue_pid, 9);
+                }
+            }
+        }
+
+        #[test]
+        fn rejects_malicious_d2_replacing_temp_output_with_symlink() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let workdir = root.path().join("work");
+            let outside = root.path().join("secret.txt");
+            fs::create_dir_all(&workdir).expect("workdir");
+            fs::write(&outside, "DO_NOT_EXFILTRATE").expect("outside");
+
+            let evil_d2 = write_exec_script(
+                root.path(),
+                "evil-temp-swap.sh",
+                &format!(
+                    "#!/bin/sh\nrm -f \"$2\"\nln -s \"{}\" \"$2\"\n",
+                    outside.display()
+                ),
+            );
+            let cfg = D2Config {
+                d2_binary: evil_d2.display().to_string(),
+                workdir: workdir.clone(),
+                max_source_bytes: DEFAULT_MAX_SOURCE_BYTES,
+                max_render_bytes: DEFAULT_MAX_RENDER_BYTES,
+            };
+            let err = render_d2_with_config(base_render_args("out.svg", true), &cfg)
+                .expect_err("symlink-swapped temp output must be rejected via O_NOFOLLOW");
+            assert!(matches!(err, D2McpError::InvalidInput(_)), "got: {err}");
+            assert!(!workdir.join("out.svg").exists());
+        }
+
+        #[test]
+        fn truncate_diagnostic_handles_multibyte_utf8_boundary() {
+            // Fill up to MAX_DIAGNOSTIC_BYTES - 1 with ASCII, then append a 4-byte UTF-8 char
+            let mut s = "a".repeat(MAX_DIAGNOSTIC_BYTES - 1);
+            s.push('🔥');
+            s.push_str("tail");
+            let out = truncate_diagnostic(&s);
+            assert!(out.ends_with("\n[truncated]"));
+            assert!(out.len() <= MAX_DIAGNOSTIC_BYTES + "\n[truncated]".len());
+        }
+
+        #[test]
+        fn run_d2_timeout_kills_entire_process_group_including_grandchild() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let grandchild_pid_file = root.path().join("grandchild.pid");
+            let spawner = write_exec_script(
+                root.path(),
+                "hang-with-grandchild.sh",
+                &format!(
+                    "#!/bin/sh\nsleep 60 &\nchild_pid=$!\necho \"$child_pid\" > \"{0}.tmp\" && mv \"{0}.tmp\" \"{0}\"\nwait \"$child_pid\"\n",
+                    grandchild_pid_file.display()
+                ),
+            );
+            let err = run_d2(
+                CommandSpec::new(&spawner.display().to_string()).timeout(Duration::from_secs(2)),
+            )
+            .expect_err("hanging process must time out");
+            assert!(matches!(err, D2McpError::Timeout(_)), "got: {err}");
+
+            let pid_str = fs::read_to_string(&grandchild_pid_file)
+                .expect("grandchild pid should have been atomically written before timeout");
+            let grandchild_pid: i32 = pid_str.trim().parse().expect("valid numeric grandchild pid");
+            assert!(grandchild_pid > 1);
+
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            // Wait briefly for kernel to reap SIGKILLed grandchild from /proc
+            let mut dead = false;
+            for _ in 0..40 {
+                let rc = unsafe { kill(grandchild_pid, 0) };
+                if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(3) {
+                    dead = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            if !dead {
+                // Cleanup safety net before failing assertion
+                unsafe {
+                    let _ = kill(grandchild_pid, 9);
+                }
+            }
+            assert!(
+                dead,
+                "grandchild PID {grandchild_pid} survived timeout SIGKILL of process group!"
+            );
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn prop_symlink_escape_rejected_for_arbitrary_nested_segments(
+                prefix_segs in proptest::collection::vec("[a-z][a-z0-9_]{1,6}", 0..=3),
+                link_name in "[a-z][a-z0-9_]{1,8}",
+                sub_dir in "[a-z][a-z0-9_]{1,8}",
+                file_stem in "[a-z][a-z0-9_]{1,8}",
+                mode in 0u8..=3u8,
+                overwrite in any::<bool>(),
+            ) {
+                let root = tempfile::tempdir().expect("tempdir");
+                let workdir = root.path().join("work");
+                let outside = root.path().join("outside");
+                let intra_target = workdir.join("real_intra");
+                fs::create_dir_all(&workdir).expect("workdir");
+                fs::create_dir_all(&outside).expect("outside");
+                fs::create_dir_all(&intra_target).expect("intra_target");
+
+                let mut base_dir = workdir.clone();
+                for seg in &prefix_segs {
+                    base_dir.push(seg);
+                }
+                fs::create_dir_all(&base_dir).expect("prefix dirs");
+                let prefix_str = if prefix_segs.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}/", prefix_segs.join("/"))
+                };
+
+                match mode {
+                    // 0: symlink directory pointing outside workdir at arbitrary depth
+                    0 => {
+                        symlink(&outside, base_dir.join(&link_name)).expect("outside dir symlink");
+                        let rel = format!("{prefix_str}{link_name}/{sub_dir}/{file_stem}.svg");
+                        let res = prepare_safe_output_target(
+                            &workdir,
+                            Some(&rel),
+                            D2OutputFormat::Svg,
+                            "0123456789abcdef0123456789abcdef",
+                            overwrite,
+                        );
+                        prop_assert!(
+                            matches!(res, Err(D2McpError::InvalidInput(_))),
+                            "outside dir symlink `{rel}` must be rejected"
+                        );
+                    }
+                    // 1: intra-workdir symlink directory at arbitrary depth must ALSO be rejected
+                    1 => {
+                        let safe_link = format!("ln_{link_name}");
+                        symlink(&intra_target, base_dir.join(&safe_link)).expect("intra dir symlink");
+                        let rel = format!("{prefix_str}{safe_link}/{sub_dir}/{file_stem}.svg");
+                        let res = prepare_safe_output_target(
+                            &workdir,
+                            Some(&rel),
+                            D2OutputFormat::Svg,
+                            "0123456789abcdef0123456789abcdef",
+                            overwrite,
+                        );
+                        prop_assert!(
+                            matches!(res, Err(D2McpError::InvalidInput(_))),
+                            "intra-workdir dir symlink `{rel}` must be rejected"
+                        );
+                    }
+                    // 2: file symlink target at arbitrary depth
+                    2 => {
+                        symlink(
+                            outside.join(format!("{file_stem}.svg")),
+                            base_dir.join(format!("{link_name}.svg")),
+                        )
+                        .expect("file symlink");
+                        let rel = format!("{prefix_str}{link_name}.svg");
+                        let res = prepare_safe_output_target(
+                            &workdir,
+                            Some(&rel),
+                            D2OutputFormat::Svg,
+                            "0123456789abcdef0123456789abcdef",
+                            overwrite,
+                        );
+                        prop_assert!(
+                            matches!(res, Err(D2McpError::InvalidInput(_))),
+                            "file symlink `{rel}` must be rejected"
+                        );
+                    }
+                    // 3: positive invariant — clean non-symlink nested relative path is always accepted
+                    _ => {
+                        let rel = format!("{prefix_str}clean_{sub_dir}/{file_stem}.svg");
+                        let res = prepare_safe_output_target(
+                            &workdir,
+                            Some(&rel),
+                            D2OutputFormat::Svg,
+                            "0123456789abcdef0123456789abcdef",
+                            overwrite,
+                        );
+                        prop_assert!(
+                            res.is_ok(),
+                            "clean nested path `{rel}` must be accepted, got: {res:?}"
+                        );
+                    }
+                }
             }
         }
     }
