@@ -1915,7 +1915,7 @@ mod tests {
             "a: @../secret.d2",
             "a: @shared",
             "...@/etc/hostname",
-            "...@/home/stranmor/secret",
+            "...@/home/user/secret",
             "...@../../etc/passwd",
             "... @/etc/hostname",
             "a: @file:///etc/passwd",
