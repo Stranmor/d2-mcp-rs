@@ -1383,7 +1383,10 @@ impl FallbackTempOutput {
 
 impl PreparedOutputTarget {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn create_temp_output(&self, ext: &str) -> Result<safe_fs::DirScopedTempOutput<'_>, D2McpError> {
+    fn create_temp_output(
+        &self,
+        ext: &str,
+    ) -> Result<safe_fs::DirScopedTempOutput<'_>, D2McpError> {
         safe_fs::DirScopedTempOutput::create(&self.parent_dir_fd, &self.canonical_parent, ext)
     }
 
@@ -1689,8 +1692,8 @@ fn run_d2(spec: CommandSpec) -> Result<CommandOutput, D2McpError> {
 
     match child.wait_timeout(spec.timeout) {
         Ok(Some(status)) => {
-            let drain_grace = PIPE_DRAIN_AFTER_EXIT_GRACE
-                .min(spec.timeout.max(PIPE_DRAIN_AFTER_KILL_GRACE));
+            let drain_grace =
+                PIPE_DRAIN_AFTER_EXIT_GRACE.min(spec.timeout.max(PIPE_DRAIN_AFTER_KILL_GRACE));
             let deadline = Instant::now() + drain_grace;
             let Some(stdout) = collect_pipe_until(&stdout_rx, deadline, "stdout")? else {
                 return Err(D2McpError::Timeout(
@@ -2368,7 +2371,10 @@ mod tests {
                 .filter_map(Result::ok)
                 .filter(|e| e.file_name().to_string_lossy().starts_with(".d2-mcp-tmp-"))
                 .collect();
-            assert!(leftovers.is_empty(), "temp output file leaked: {leftovers:?}");
+            assert!(
+                leftovers.is_empty(),
+                "temp output file leaked: {leftovers:?}"
+            );
 
             // Failing fake d2 writes partial garbage to temp path then exits 1
             let failing_d2 = write_exec_script(
@@ -2521,7 +2527,10 @@ mod tests {
 
             let pid_str = fs::read_to_string(&grandchild_pid_file)
                 .expect("grandchild pid should have been atomically written before timeout");
-            let grandchild_pid: i32 = pid_str.trim().parse().expect("valid numeric grandchild pid");
+            let grandchild_pid: i32 = pid_str
+                .trim()
+                .parse()
+                .expect("valid numeric grandchild pid");
             assert!(grandchild_pid > 1);
 
             unsafe extern "C" {
